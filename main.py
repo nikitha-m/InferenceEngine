@@ -20,12 +20,15 @@ def load_tensor(path, header, header_len, layer):
     start, end = info["data_offsets"]
     size = end - start
     
-    with open(path, "rb") as f:
-        f.seek(8+header_len+start)
-        raw = np.frombuffer(f.read(size), dtype=np.uint16)
-    # Because numpy requires it
-    floats = (raw.astype(np.uint32) << 16).view(np.float32)
-    return floats.reshape(info["shape"])
+    # Memory-map the raw BF16 bytes: nothing is read until it's used,
+    # and macOS can drop the pages again instead of swapping
+    raw = np.memmap(path, dtype=np.uint16, mode="r",
+                    offset=8 + header_len + start, shape=(size // 2,))
+    return raw.reshape(info["shape"])
+
+def bf16_to_f32(raw):
+    # numpy has no BF16 math, so convert right before use and let it be freed after
+    return (raw.astype(np.uint32) << 16).view(np.float32)
 
 def rmsnorm(x, w, eps=1e-5):
     rms = np.sqrt(np.mean(x**2, axis=-1, keepdims=True) + eps) 
@@ -58,45 +61,53 @@ def apply_rope(x, positions, freqs):
 # Weights are split across 2 files; the index says which file has each tensor
 D = "models/Llama-3.2-3B-Instruct/"
 index = json.load(open(D + "model.safetensors.index.json"))["weight_map"]
-headers = {}
 
-def get(name):
-    file = D + index[name]
-    if file not in headers:
-        headers[file] = read_header(file)   # read each file's header only once
-    header, n = headers[file]
-    return load_tensor(file, header, n, name)
+def load_model():
+    # Runs once at startup: tokenizer + every weight, kept as raw BF16 (6 GB, not 12 GB)
+    tok = Tokenizer.from_file(D + "tokenizer.json")
+    headers = {}
+    weights = {}
+    for name, fname in index.items():
+        file = D + fname
+        if file not in headers:
+            headers[file] = read_header(file)   # read each file's header only once
+        header, n = headers[file]
+        weights[name] = load_tensor(file, header, n, name)
+    return {"tok": tok, "weights": weights}
 
-def answer(prompt):
+def get(model, name):
+    # Hand out a float32 copy for the math; it's freed once the layer is done
+    return bf16_to_f32(model["weights"][name])
+
+def answer(prompt, model):
     # 1. Tokenize and get token id
-    tok = Tokenizer.from_file("models/Llama-3.2-3B-Instruct/tokenizer.json")
+    tok = model["tok"]
     ids = tok.encode(prompt).ids
 
-    # 5. Headers are now read by get(), from whichever file holds the tensor
+    # 5. Headers and weights were loaded once in load_model()
 
-    # 6. Then build the embedding table
-    embed = get("model.embed_tokens.weight")
-
-    x = embed[ids]
-
+    # 6. Then look up the embedding rows (convert only these T rows, not the whole table)
+    embed = model["weights"]["model.embed_tokens.weight"]   # raw BF16 [128256, 3072]
+    x = bf16_to_f32(embed[ids])
+    print("value of ig ",x)
     # Run the same steps for every layer, each with its own weights
     for L in range(28):
-        w = get(f"model.layers.{L}.input_layernorm.weight") # size = [3072]
+        w = get(model, f"model.layers.{L}.input_layernorm.weight") # size = [3072]
 
         # 7. Normalize the values
         h = rmsnorm(x, w)
 
         # 8. Attention mechanism. to see how the previous words impact the current word
         p = f"model.layers.{L}.self_attn."
-        Wq = get(p + "q_proj.weight")
-        Wk = get(p + "k_proj.weight")
-        Wv = get(p + "v_proj.weight")
+        Wq = get(model, p + "q_proj.weight")
+        Wk = get(model, p + "k_proj.weight")
+        Wv = get(model, p + "v_proj.weight")
 
         q = h @ Wq.T
         k = h @ Wk.T
         v = h @ Wv.T
-        if L == 0:
-            print(q.shape, k.shape, v.shape)
+        # if L == 0:
+        #     print(q.shape, k.shape, v.shape)
 
         # 9. Applying RoPE
         T = len(ids)
@@ -133,27 +144,21 @@ def answer(prompt):
         out = out.reshape(T, 3072)
 
         # Mix the heads' results together
-        Wo = get(p + "o_proj.weight")   # [3072, 3072]
+        Wo = get(model, p + "o_proj.weight")   # [3072, 3072]
         attn = out @ Wo.T
 
         # Add back: adjust x instead of replacing it
         x = x + attn
 
-        if L == 0:
-            words = [tok.id_to_token(i) for i in ids]
-            avg = scores.mean(axis=0)[-1]
-            for word, pct in zip(words, avg):
-                print(f"{word:12} {pct:.0%}")
-
         # 12. RMSNorm again, with a different weight
         m = f"model.layers.{L}."
-        w2 = get(m + "post_attention_layernorm.weight")
+        w2 = get(model, m + "post_attention_layernorm.weight")
         h = rmsnorm(x, w2)
 
         # 13. MLP: expand to 8192, filter, shrink back to 3072
-        Wg = get(m + "mlp.gate_proj.weight")   # [8192, 3072]
-        Wu = get(m + "mlp.up_proj.weight")     # [8192, 3072]
-        Wd = get(m + "mlp.down_proj.weight")   # [3072, 8192]
+        Wg = get(model, m + "mlp.gate_proj.weight")   # [8192, 3072]
+        Wu = get(model, m + "mlp.up_proj.weight")     # [8192, 3072]
+        Wd = get(model, m + "mlp.down_proj.weight")   # [3072, 8192]
 
         g = h @ Wg.T
         u = h @ Wu.T
@@ -164,11 +169,12 @@ def answer(prompt):
         x = x + mlp
 
     # 14. Final norm, then compare the last word's vector to every token's embedding
-    x = rmsnorm(x, get("model.norm.weight"))
-    logits = x[-1] @ embed.T                 # [128256], one score per token
+    x = rmsnorm(x, get(model, "model.norm.weight"))
+    logits = x[-1] @ bf16_to_f32(embed).T    # [128256], one score per token
     next_id = int(np.argmax(logits))
     print(tok.decode([next_id]))
 
 if __name__ == "__main__":
+    model = load_model()    # once, not per prompt
     prompt = input()
-    answer(prompt)
+    answer(prompt, model)
