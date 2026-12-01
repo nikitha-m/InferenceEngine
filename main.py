@@ -79,17 +79,15 @@ def get(model, name):
     # Hand out a float32 copy for the math; it's freed once the layer is done
     return bf16_to_f32(model["weights"][name])
 
-def answer(prompt, model):
-    # 1. Tokenize and get token id
-    tok = model["tok"]
-    ids = tok.encode(prompt).ids
+def answer(ids, model, cache, start):
+    # ids: only the NEW tokens (whole prompt on prefill, then 1 token per decode step)
+    # cache: {layer: (k, v)} saved from earlier calls; start: tokens already in the cache
 
     # 5. Headers and weights were loaded once in load_model()
 
     # 6. Then look up the embedding rows (convert only these T rows, not the whole table)
     embed = model["weights"]["model.embed_tokens.weight"]   # raw BF16 [128256, 3072]
     x = bf16_to_f32(embed[ids])
-    print("value of ig ",x)
     # Run the same steps for every layer, each with its own weights
     for L in range(28):
         w = get(model, f"model.layers.{L}.input_layernorm.weight") # size = [3072]
@@ -115,20 +113,27 @@ def answer(prompt, model):
         k = k.reshape(T, 8, 128)
         v = v.reshape(T, 8, 128)
 
-        positions = np.arange(T)
+        positions = np.arange(start, start + T)   # real positions, continuing after the cache
         freqs = rope_frequencies()
         q = apply_rope(q, positions, freqs)
         k = apply_rope(k, positions, freqs)
 
-        # 10. Attention scores
+        # 10. KV cache: add the new tokens' k, v (after RoPE, before repeat) to this layer's saved ones
+        if L in cache:
+            k = np.concatenate([cache[L][0], k], axis=0)   # [start+T, 8, 128]
+            v = np.concatenate([cache[L][1], v], axis=0)
+        cache[L] = (k, v)
+
+        # Attention scores
         k = np.repeat(k, 3, axis=1)                      # [T, 24, 128]
         v = np.repeat(v, 3, axis=1)
 
         # Score: dot product of every q with every k, per head
-        scores = np.einsum("thd,shd->hts", q, k) / np.sqrt(128)   # [24, T, T]
+        scores = np.einsum("thd,shd->hts", q, k) / np.sqrt(128)   # [24, T, start+T]
 
         # Words can't look at future words
-        mask = np.triu(np.ones((T, T)), k=1) == 1
+        # A key is "future" if its position is after the query's position
+        mask = np.arange(start + T)[None, :] > positions[:, None]
         scores[:, mask] = -np.inf
 
         # Softmax: turn scores into percentages per row
@@ -137,8 +142,6 @@ def answer(prompt, model):
 
         # Blend the v's by those percentages
         out = np.einsum("hts,shd->thd", scores, v)       # [T, 24, 128]
-        if L == 0:
-            print(out.shape)
 
         # 11. Combine heads: 24 × 128 → 3072 per word
         out = out.reshape(T, 3072)
@@ -172,9 +175,27 @@ def answer(prompt, model):
     x = rmsnorm(x, get(model, "model.norm.weight"))
     logits = x[-1] @ bf16_to_f32(embed).T    # [128256], one score per token
     next_id = int(np.argmax(logits))
-    print(tok.decode([next_id]))
+    return next_id
 
 if __name__ == "__main__":
     model = load_model()    # once, not per prompt
     prompt = input()
-    answer(prompt, model)
+
+    # 1. Tokenize and get token id
+    tok = model["tok"]
+    ids = tok.encode(prompt).ids
+
+    token_limit = 250
+    cache = {}
+
+    # Prefill: run the whole prompt once, filling the cache
+    next_id = answer(ids, model, cache, 0)
+    start = len(ids)
+
+    # Decode: one new token per step; the cache remembers everything before it
+    i = 0
+    while i < token_limit and next_id not in (128001, 128008, 128009):
+        print(tok.decode([next_id]), end="", flush=True)
+        next_id = answer([next_id], model, cache, start)
+        start += 1
+        i += 1
