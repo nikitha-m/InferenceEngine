@@ -4,6 +4,7 @@ import json
 import struct
 import numpy as np 
 import math
+import ctypes
 
 def read_header(path):
     with open(path, "rb") as f:
@@ -29,6 +30,18 @@ def load_tensor(path, header, header_len, layer):
 def bf16_to_f32(raw):
     # numpy has no BF16 math, so convert right before use and let it be freed after
     return (raw.astype(np.uint32) << 16).view(np.float32)
+
+# C kernel (kernels/matmul_bf16.c): multiplies by BF16 weights directly, no float32 copy
+_lib = ctypes.CDLL("kernels/libmatmul_bf16.dylib")
+_lib.matmul_bf16.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 3
+
+def mm(x, W):
+    # Same as x @ W.T, but W stays raw BF16 [out, in]
+    x = np.ascontiguousarray(x, dtype=np.float32)
+    T, n_in = x.shape
+    y = np.empty((T, W.shape[0]), dtype=np.float32)
+    _lib.matmul_bf16(x.ctypes.data, W.ctypes.data, y.ctypes.data, T, n_in, W.shape[0])
+    return y
 
 def rmsnorm(x, w, eps=1e-5):
     rms = np.sqrt(np.mean(x**2, axis=-1, keepdims=True) + eps) 
@@ -97,13 +110,13 @@ def answer(ids, model, cache, start):
 
         # 8. Attention mechanism. to see how the previous words impact the current word
         p = f"model.layers.{L}.self_attn."
-        Wq = get(model, p + "q_proj.weight")
-        Wk = get(model, p + "k_proj.weight")
-        Wv = get(model, p + "v_proj.weight")
+        Wq = model["weights"][p + "q_proj.weight"]
+        Wk = model["weights"][p + "k_proj.weight"]
+        Wv = model["weights"][p + "v_proj.weight"]
 
-        q = h @ Wq.T
-        k = h @ Wk.T
-        v = h @ Wv.T
+        q = mm(h, Wq)
+        k = mm(h, Wk)
+        v = mm(h, Wv)
         # if L == 0:
         #     print(q.shape, k.shape, v.shape)
 
@@ -147,8 +160,8 @@ def answer(ids, model, cache, start):
         out = out.reshape(T, 3072)
 
         # Mix the heads' results together
-        Wo = get(model, p + "o_proj.weight")   # [3072, 3072]
-        attn = out @ Wo.T
+        Wo = model["weights"][p + "o_proj.weight"]   # [3072, 3072]
+        attn = mm(out, Wo)
 
         # Add back: adjust x instead of replacing it
         x = x + attn
@@ -159,21 +172,21 @@ def answer(ids, model, cache, start):
         h = rmsnorm(x, w2)
 
         # 13. MLP: expand to 8192, filter, shrink back to 3072
-        Wg = get(model, m + "mlp.gate_proj.weight")   # [8192, 3072]
-        Wu = get(model, m + "mlp.up_proj.weight")     # [8192, 3072]
-        Wd = get(model, m + "mlp.down_proj.weight")   # [3072, 8192]
+        Wg = model["weights"][m + "mlp.gate_proj.weight"]   # [8192, 3072]
+        Wu = model["weights"][m + "mlp.up_proj.weight"]     # [8192, 3072]
+        Wd = model["weights"][m + "mlp.down_proj.weight"]   # [3072, 8192]
 
-        g = h @ Wg.T
-        u = h @ Wu.T
+        g = mm(h, Wg)
+        u = mm(h, Wu)
         silu = g / (1 + np.exp(-g))            # gate: near 0 for negatives, passes positives
-        mlp = (silu * u) @ Wd.T
+        mlp = mm(silu * u, Wd)
 
         # Add back
         x = x + mlp
 
     # 14. Final norm, then compare the last word's vector to every token's embedding
     x = rmsnorm(x, get(model, "model.norm.weight"))
-    logits = x[-1] @ bf16_to_f32(embed).T    # [128256], one score per token
+    logits = mm(x[-1:], embed)[0]           # [128256], one score per token
     next_id = int(np.argmax(logits))
     return next_id
 
